@@ -1,0 +1,6 @@
+{
+  "name": "Notification Summary Card",
+  "render_readme": true,
+  "filename": "notification-summary-card.js",
+  "homeassistant": "2023.9.0"
+}

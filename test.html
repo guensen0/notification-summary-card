@@ -1,0 +1,751 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>notification-summary-card — Selbsttest</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 24px; max-width: 900px; }
+  h1 { font-size: 18px; }
+  table { border-collapse: collapse; width: 100%; margin-bottom: 24px; }
+  td, th { text-align: left; padding: 4px 8px; border-bottom: 1px solid #ddd; vertical-align: top; }
+  .ok { color: #0a0; font-weight: 700; }
+  .fail { color: #c00; font-weight: 700; }
+  #summary { padding: 8px 12px; border-radius: 6px; font-weight: 700; margin-bottom: 16px; }
+  .pass { background: #e6f7e6; color: #060; }
+  .nope { background: #fdeaea; color: #900; }
+  pre { background: #f6f6f6; padding: 8px; overflow-x: auto; }
+  .preview { border: 1px solid #ccc; border-radius: 8px; padding: 12px; margin-bottom: 24px; }
+  .pageinfo { background: #fff8e1; border: 1px solid #ffe082; border-radius: 6px; padding: 8px 12px; }
+</style>
+</head>
+<body>
+<h1>notification-summary-card — Selbsttest</h1>
+<p>
+  Prüft die Logik der Karte ohne Home Assistant: Bedingungen, Zählung, Badge,
+  Umschaltung kompakt/Liste, Dialog und Editor. Die HA-Elemente
+  (<code>ha-card</code>, <code>ha-icon</code>, <code>ha-dialog</code>,
+  <code>ha-form</code>) sind durch Platzhalter ersetzt — das Aussehen wird hier
+  also <em>nicht</em> geprüft, nur das Verhalten.
+</p>
+<p><strong>Starten — der einfachste Weg:</strong> diese Datei zusammen mit
+  <code>notification-summary-card.js</code> nach <code>/config/www/</code> kopieren
+  und <code>http://&lt;dein-ha&gt;:8123/local/test.html</code> öffnen. Home Assistant
+  liefert den Ordner <code>www</code> als <code>/local/</code> aus, ein eigener
+  Webserver ist also nicht nötig.</p>
+<p><strong>Alternativ lokal:</strong> im Ordner <code>dist/</code>
+  <code>python3 -m http.server 8123</code> ausführen und
+  <code>http://localhost:8123/test.html</code> öffnen. <em>Direkt per Doppelklick
+  geht nicht</em> — Browser verbieten ES-Module über <code>file://</code>, die Seite
+  bleibt dann bei „läuft …" stehen.</p>
+
+<p class="pageinfo">Diese Testseite gehört zu Karte <b>0.1.25</b>. Steht hier eine
+  kleinere Nummer als in deiner <code>notification-summary-card.js</code>, ist es
+  eine <strong>alte Kopie</strong> — beide Dateien zusammen neu kopieren. Dieser
+  Hinweis erscheint auch dann, wenn das Skript abbricht.</p>
+
+<div id="summary">läuft …</div>
+<table id="results"><thead><tr><th>#</th><th>Test</th><th>Ergebnis</th></tr></thead><tbody></tbody></table>
+
+<h2>Vorschau (mit Platzhalter-Elementen)</h2>
+<div class="preview"><div id="preview-compact"></div></div>
+<div class="preview"><div id="preview-grid"></div></div>
+
+<script type="module">
+// --- Platzhalter fuer die HA-Elemente ------------------------------------- //
+for (const tag of ["ha-card", "ha-icon", "ha-dialog", "ha-expansion-panel"]) {
+  if (!customElements.get(tag)) {
+    customElements.define(tag, class extends HTMLElement {});
+  }
+}
+if (!customElements.get("ha-form")) {
+  customElements.define("ha-form", class extends HTMLElement {
+    set schema(v) { this._schema = v; }
+    get schema() { return this._schema; }
+    set data(v) { this._data = v; }
+    get data() { return this._data; }
+  });
+}
+
+// loadCardHelpers nachbilden - so ist dialog_card prüfbar
+window.loadCardHelpers = async () => ({
+  createCardElement: (config) => {
+    const el = document.createElement("div");
+    el.className = "stub-card";
+    el.dataset.cardType = config.type || "?";
+    el.setConfig = () => {};
+    return el;
+  },
+});
+
+import { _internals } from "./notification-summary-card.js";
+const {
+  evalCondition, itemActive, itemCount, evaluateGroups, totalCount,
+  collectTemplates, collectEntities, resolveText, templateKey, cssColor, resolveColor,
+  itemKey,
+} = _internals;
+
+// --- Testgerüst ------------------------------------------------------------ //
+let pass = 0, fail = 0;
+const tbody = document.querySelector("#results tbody");
+function check(name, actual, expected) {
+  const a = JSON.stringify(actual), e = JSON.stringify(expected);
+  const ok = a === e;
+  ok ? pass++ : fail++;
+  const tr = document.createElement("tr");
+  tr.innerHTML = `<td>${pass + fail}</td><td>${name}</td>` +
+    `<td class="${ok ? "ok" : "fail"}">${ok ? "ok" : `FAIL — ist ${a}, soll ${e}`}</td>`;
+  tbody.appendChild(tr);
+}
+
+// --- Nachgebaute Zustände (deine Anlage) ---------------------------------- //
+const QUIET = {
+  "sensor.demo_bin_general": "9",
+  "sensor.demo_bin_bio": "5",
+  "sensor.demo_bin_recycling": "12",
+  "sensor.demo_bin_paper": "3",
+  "input_boolean.demo_dishwasher_done": "off",
+  "input_boolean.demo_dishwasher_running": "off",
+  "input_boolean.demo_washer_done": "off",
+  "input_boolean.demo_washer_running": "off",
+  "switch.demo_irrigation_terrace": "off",
+  "timer.demo_irrigation": "idle",
+  "timer.demo_irrigation_short": "idle",
+  "sensor.demo_flow_rain": "0",
+  "sensor.demo_flow_tap": "0",
+  "binary_sensor.demo_leak": "off",
+  "sensor.demo_inverter_status": "alles online",
+  "sensor.demo_devices_offline": "0",
+  "sensor.demo_notification": "",
+  "sensor.demo_stale_devices": "0",
+};
+
+function hassWith(overrides = {}) {
+  const states = {};
+  for (const [k, v] of Object.entries({ ...QUIET, ...overrides })) states[k] = { state: v, attributes: {} };
+  return { states, connection: { subscribeMessage: () => Promise.resolve(() => {}) }, callService: () => {} };
+}
+
+const CONFIG = {
+  compact_above: 2,
+  badge_from: 2,
+  columns: 2,
+  groups: [
+    { name: "Alarm", icon: "mdi:water-alert", color: "red", pulse: true, items: [
+      { entity: "binary_sensor.demo_leak",
+        primary: "Wasser im Keller", conditions: [{ type: "state", value: "on" }] },
+    ]},
+    { name: "Müllabfuhr", icon: "mdi:trash-can", color: "amber", items: [
+      { entity: "sensor.demo_bin_general", primary: "Restmüll", conditions: [{ type: "below", value: 2 }] },
+      { entity: "sensor.demo_bin_bio", primary: "Biomüll", conditions: [{ type: "below", value: 2 }] },
+      { entity: "sensor.demo_bin_recycling", primary: "Wertstoff", conditions: [{ type: "below", value: 2 }] },
+      { entity: "sensor.demo_bin_paper", primary: "Papier", conditions: [{ type: "below", value: 2 }] },
+    ]},
+    { name: "Hausgeräte", icon: "mdi:washing-machine", color: "green", items: [
+      { entity: "input_boolean.demo_dishwasher_done", primary: "Spülmaschine", match: "any", conditions: [
+        { type: "state", value: "on" },
+        { entity: "input_boolean.demo_dishwasher_running", type: "state", value: "on" },
+      ]},
+      { entity: "input_boolean.demo_washer_done", primary: "Waschmaschine", match: "any", conditions: [
+        { type: "state", value: "on" },
+        { entity: "input_boolean.demo_washer_running", type: "state", value: "on" },
+      ]},
+    ]},
+    { name: "Bewässerung", icon: "mdi:sprinkler-variant", color: "light-blue", items: [
+      { entity: "switch.demo_irrigation_terrace", primary: "Terrasse", conditions: [{ type: "state", value: "on" }] },
+      { entity: "switch.demo_irrigation_garden", primary: "Garten", match: "any", conditions: [
+        { entity: "timer.demo_irrigation", type: "state", value: "active" },
+        { entity: "timer.demo_irrigation_short", type: "state", value: "active" },
+        { entity: "sensor.demo_flow_rain", type: "above", value: 0 },
+        { entity: "sensor.demo_flow_tap", type: "above", value: 0 },
+      ]},
+    ]},
+    { name: "Technik offline", icon: "mdi:lan-disconnect", color: "orange", items: [
+      { entity: "sensor.demo_inverter_status", primary: "SMA Sensor", conditions: [{ type: "state", value: "SMA offline" }] },
+      { entity: "sensor.demo_devices_offline", primary: "Zigbee offline", conditions: [{ type: "above", value: 0 }] },
+    ]},
+    { name: "Update-Check", icon: "mdi:update", color: "orange", items: [
+      { entity: "sensor.demo_stale_devices", primary: "Update-Check veraltet",
+        count: "state", conditions: [{ type: "above", value: 0 }] },
+    ]},
+    { name: "Benachrichtigung", icon: "mdi:bell-badge", color: "orange", items: [
+      { entity: "sensor.demo_notification", primary: "Benachrichtigung", conditions: [{ type: "has_value" }] },
+    ]},
+  ],
+};
+
+function counts(overrides) {
+  const ev = evaluateGroups(CONFIG, hassWith(overrides), {});
+  return { per: ev.map((e) => e.count), total: totalCount(ev) };
+}
+
+// --- 1) Einzelne Bedingungen --------------------------------------------- //
+const h = hassWith();
+check("state: trifft zu", evalCondition({ type: "state", entity: "sensor.demo_inverter_status", value: "alles online" }, h, {}), true);
+check("state: trifft nicht zu", evalCondition({ type: "state", entity: "sensor.demo_inverter_status", value: "offline" }, h, {}), false);
+check("not_state", evalCondition({ type: "not_state", entity: "sensor.demo_inverter_status", value: "offline" }, h, {}), true);
+check("below: 9 < 2 ist falsch", evalCondition({ type: "below", entity: "sensor.demo_bin_general", value: 2 }, h, {}), false);
+check("below: 1 < 2 ist wahr", evalCondition({ type: "below", entity: "sensor.demo_bin_general", value: 2 }, hassWith({ "sensor.demo_bin_general": "1" }), {}), true);
+check("below: 'unknown' zählt nicht", evalCondition({ type: "below", entity: "sensor.demo_bin_general", value: 2 }, hassWith({ "sensor.demo_bin_general": "unknown" }), {}), false);
+check("above: 0 > 0 ist falsch", evalCondition({ type: "above", entity: "sensor.demo_devices_offline", value: 0 }, h, {}), false);
+check("has_value: leer ist falsch", evalCondition({ type: "has_value", entity: "sensor.demo_notification" }, h, {}), false);
+check("has_value: Text ist wahr", evalCondition({ type: "has_value", entity: "sensor.demo_notification" }, hassWith({ "sensor.demo_notification": "Tür offen" }), {}), true);
+check("fehlende Entität ist falsch", evalCondition({ type: "has_value", entity: "sensor.gibt_es_nicht" }, h, {}), false);
+const tplCond = { type: "template", template: "{{ 1 + 1 == 2 }}" };
+check("template: 'True' zählt", evalCondition(tplCond, h, { [templateKey(tplCond.template)]: "True" }), true);
+check("template: noch nicht gerendert zählt nicht", evalCondition(tplCond, h, {}), false);
+
+// --- 2) Meldung aktiv, ODER-Verknüpfung ---------------------------------- //
+const spuel = CONFIG.groups[2].items[0];
+check("Spülmaschine ruhig", itemActive(spuel, h, {}), false);
+check("Spülmaschine 'läuft' genügt", itemActive(spuel, hassWith({ "input_boolean.demo_dishwasher_running": "on" }), {}), true);
+check("match:all verlangt beide", itemActive({ ...spuel, match: "all" }, hassWith({ "input_boolean.demo_dishwasher_running": "on" }), {}), false);
+
+// --- 3) Zählung ---------------------------------------------------------- //
+check("alles ruhig -> 0", counts({}), { per: [0,0,0,0,0,0,0], total: 0 });
+check("Restmüll heute + Papier morgen -> 2", counts({ "sensor.demo_bin_general": "0", "sensor.demo_bin_paper": "1" }).total, 2);
+check("Wama fertig UND läuft -> eine Meldung", counts({ "input_boolean.demo_washer_done": "on", "input_boolean.demo_washer_running": "on" }).total, 1);
+check("Gardena-Timer aktiv -> 1", counts({ "timer.demo_irrigation": "active" }).total, 1);
+check("SMA offline + 3 Zigbee -> 2 in einer Gruppe", counts({ "sensor.demo_inverter_status": "SMA offline", "sensor.demo_devices_offline": "3" }).per[4], 2);
+check("count:'state' zählt Geräte -> 3", counts({ "sensor.demo_stale_devices": "3" }).total, 3);
+check("Benachrichtigung -> 1", counts({ "sensor.demo_notification": "Tür offen" }).total, 1);
+check("itemCount ohne Zahl -> 0", itemCount({ entity: "sensor.demo_notification", count: "state" }, hassWith({ "sensor.demo_notification": "Text" })), 0);
+
+// --- 4) Sammeln von Entitäten und Templates ------------------------------ //
+check("collectEntities findet alle 19", collectEntities(CONFIG).length, 19);
+check("keine Templates in dieser Konfiguration", collectTemplates(CONFIG).size, 0);
+const tplCfg = { primary: "{{ states('sensor.x') }}", groups: [{ color: "{{ 'red' }}", items: [{ secondary: "{% if 1 %}a{% endif %}" }] }] };
+check("collectTemplates findet 3", collectTemplates(tplCfg).size, 3);
+check("resolveText ersetzt {count}", resolveText("{count} Meldungen", {}, 5), "5 Meldungen");
+check("Standard fuer die erste Zeile heisst 'primary'", _internals.DEFAULTS.primary, "{count} Meldungen");
+check("kein 'title' mehr auf Kartenebene", _internals.DEFAULTS.title, undefined);
+check("resolveText nimmt gerenderten Wert", resolveText("{{ x }}", { [templateKey("{{ x }}")]: "hallo" }, 0), "hallo");
+check("cssColor kennt die Palette", cssColor("red", "x").includes("--red-color"), true);
+check("cssColor lässt CSS durch", cssColor("#abcdef", "x"), "#abcdef");
+check("resolveColor rendert Template", resolveColor("{{ c }}", { [templateKey("{{ c }}")]: "green" }, "x").includes("--green-color"), true);
+
+// --- 5) Die Karte im DOM ------------------------------------------------- //
+function makeCard(overrides, config = CONFIG) {
+  const card = document.createElement("notification-summary-card");
+  card.setConfig({ type: "custom:notification-summary-card", ...config });
+  document.body.appendChild(card);
+  card.hass = hassWith(overrides);
+  return card;
+}
+
+const empty = makeCard({});
+check("0 Meldungen -> Karte ausgeblendet", empty.style.display, "none");
+empty.remove();
+
+const grid = makeCard({ "sensor.demo_bin_general": "0" });
+check("1 Meldung -> Listenansicht (keine Chips)", grid.shadowRoot.querySelectorAll(".chip").length, 0);
+check("1 Meldung -> genau eine Zeile", grid.shadowRoot.querySelectorAll(".row").length, 1);
+check("Zeilentext stimmt", grid.shadowRoot.querySelector(".row .primary").textContent, "Restmüll");
+check("Listenansicht: je Meldung eine eigene Karte", grid.shadowRoot.querySelectorAll("ha-card.tile").length, 1);
+check("Listenansicht: Symbol pulsiert nicht ohne pulse", grid.shadowRoot.querySelectorAll(".shape.pulse").length, 0);
+check("Listenansicht: kein äußerer Rahmen um das Raster", grid.shadowRoot.querySelectorAll("ha-card.compact").length, 0);
+check("Listenansicht: das Raster steht nicht in einer Karte", !grid.shadowRoot.querySelector("ha-card .grid"), true);
+document.querySelector("#preview-grid").appendChild(grid);
+
+const compact = makeCard({
+  "sensor.demo_bin_general": "0", "sensor.demo_bin_paper": "1",
+  "binary_sensor.demo_leak": "on",
+  "sensor.demo_stale_devices": "2",
+});
+check("5 Meldungen -> kompakt", compact.shadowRoot.querySelectorAll(".row-wrap").length, 1);
+check("kompakt: genau eine Karte", compact.shadowRoot.querySelectorAll("ha-card").length, 1);
+check("kompakt: das ist die zusammengefasste", compact.shadowRoot.querySelectorAll("ha-card.compact").length, 1);
+check("kompakt: 3 Chips sichtbar", compact.shadowRoot.querySelectorAll(".chip").length, 3);
+check("kompakt: Überschrift zählt alles", compact.shadowRoot.querySelector(".primary").textContent, "5 Meldungen");
+const badges = [...compact.shadowRoot.querySelectorAll(".chip")].map((c) => {
+  const b = c.querySelector(".badge"); return b ? b.textContent : "";
+});
+check("Badge erst ab 2 (Alarm ohne, Müll 2, Update 2)", badges, ["", "2", "2"]);
+check("Alarm-Chip pulsiert", compact.shadowRoot.querySelector(".chip").classList.contains("pulse"), true);
+check("kein Dialog offen", compact.shadowRoot.querySelectorAll("ha-dialog").length, 0);
+compact.shadowRoot.querySelectorAll(".chip")[1].click();
+check("Klick auf Müll-Chip öffnet Dialog", compact.shadowRoot.querySelectorAll("ha-dialog").length, 1);
+check("Dialog zeigt nur die 2 Müll-Meldungen", compact.shadowRoot.querySelectorAll("ha-dialog .row").length, 2);
+check("Dialog: auch dort getrennte Kacheln", compact.shadowRoot.querySelectorAll("ha-dialog ha-card.tile").length, 2);
+check("Dialog: Kacheln sind eigene Elemente, nicht verschachtelt", compact.shadowRoot.querySelectorAll("ha-dialog ha-card.tile ha-card").length, 0);
+check("Dialog: Kacheln bekommen eine eigene Kontur", [...compact.shadowRoot.querySelectorAll("style")].some((st) => st.textContent.includes(".dialog-body ha-card.tile")), true);
+const css = [...compact.shadowRoot.querySelectorAll("style")].map((st) => st.textContent).join("");
+for (const v of ["--ha-dialog-surface-background", "--ha-dialog-scrim-backdrop-filter", "--nsc-dialog-background", "--nsc-dialog-backdrop-filter"]) {
+  check(`Dialog-Stil setzt ${v}`, css.includes(v), true);
+}
+compact.shadowRoot.querySelector(".main") && compact.shadowRoot.querySelector(".main").click();
+check("Klick auf die Karte zeigt alle Gruppen", compact.shadowRoot.querySelectorAll("ha-dialog .group-title").length, 3);
+check("Gesamt-Popup zeigt dialog_title als Titel", compact.shadowRoot.querySelector("ha-dialog .dtitle-text").textContent, "Meldungen");
+check("kein heading-Attribut (ha-dialog zeigt es nicht an)", compact.shadowRoot.querySelector("ha-dialog").hasAttribute("heading"), false);
+check("Titel wird selbst gezeichnet", !!compact.shadowRoot.querySelector("ha-dialog .dtitle-text"), true);
+check("kein eigenes Schließen-Kreuz (ha-dialog bringt eines mit)", compact.shadowRoot.querySelectorAll("ha-dialog .dclose").length, 0);
+const eigenerTitel = { ...CONFIG, dialog_title: "Alle Meldungen im Haus" };
+const dt = makeCard({ "binary_sensor.demo_leak": "on", "sensor.demo_bin_general": "0", "sensor.demo_bin_bio": "1" }, eigenerTitel);
+dt.shadowRoot.querySelector(".main").click();
+check("eigener dialog_title erscheint", dt.shadowRoot.querySelector("ha-dialog .dtitle-text").textContent, "Alle Meldungen im Haus");
+dt.remove();
+// leeres Feld im Editor darf den Titel nicht verschlucken
+const leer = makeCard({ "binary_sensor.demo_leak": "on", "sensor.demo_bin_general": "0", "sensor.demo_bin_bio": "1" }, { ...CONFIG, dialog_title: "" });
+leer.shadowRoot.querySelector(".main").click();
+check("leerer dialog_title fällt auf den Standard zurück", leer.shadowRoot.querySelector("ha-dialog .dtitle-text").textContent, "Meldungen");
+leer.remove();
+const namenlos = makeCard({ "sensor.demo_bin_general": "0" }, {
+  compact_above: 0,
+  groups: [{ name: "", icon: "mdi:trash-can", items: [
+    { entity: "sensor.demo_bin_general", primary: "Restmüll", conditions: [{ type: "below", value: 2 }] },
+  ]}],
+});
+namenlos.shadowRoot.querySelector(".chip").click();
+check("Gruppe ohne Namen bekommt trotzdem einen Titel", namenlos.shadowRoot.querySelector("ha-dialog .dtitle-text").textContent, "Meldungen");
+namenlos.remove();
+document.querySelector("#preview-compact").appendChild(compact);
+
+// --- 6) Fehlerhafte Konfiguration ---------------------------------------- //
+function throws(fn) { try { fn(); return false; } catch (e) { return true; } }
+const c = document.createElement("notification-summary-card");
+check("groups muss Liste sein", throws(() => c.setConfig({ groups: {} })), true);
+check("unbekannter Bedingungstyp fliegt auf", throws(() => c.setConfig({ groups: [{ items: [{ entity: "a.b", conditions: [{ type: "quatsch" }] }] }] })), true);
+check("template ohne template fliegt auf", throws(() => c.setConfig({ groups: [{ items: [{ entity: "a.b", conditions: [{ type: "template" }] }] }] })), true);
+check("gültige Konfiguration geht durch", throws(() => c.setConfig(CONFIG)), false);
+check("getStubConfig liefert Vorschau", !!customElements.get("notification-summary-card").getStubConfig(hassWith({})).groups, true);
+
+// --- 7) Editor ----------------------------------------------------------- //
+const editor = document.createElement("notification-summary-card-editor");
+document.body.appendChild(editor);
+editor.hass = hassWith({});
+editor.setConfig(JSON.parse(JSON.stringify(CONFIG)));
+check("Editor rendert eine Box pro Gruppe", editor.shadowRoot.querySelectorAll(".group").length, 7);
+check("Gruppen sind einklappbar", editor.shadowRoot.querySelector(".group").tagName.toLowerCase(), "ha-expansion-panel");
+check("Gruppen starten eingeklappt", editor.shadowRoot.querySelectorAll(".group[expanded]").length, 0);
+check("Kopfzeile nennt die Anzahl der Meldungen", editor.shadowRoot.querySelectorAll(".group .head .count")[1].textContent, "4 Meldungen");
+check("Kopfzeile im header-Slot", editor.shadowRoot.querySelector(".group .head").slot, "header");
+check("Werkzeuge im icons-Slot", editor.shadowRoot.querySelector(".group .ptools").slot, "icons");
+check("Editor rendert Formulare", editor.shadowRoot.querySelectorAll("ha-form").length > 20, true);
+const schemaNames = [...editor.shadowRoot.querySelectorAll("ha-form")]
+  .map((f) => (f.schema || []).map((x) => x.name).join(","));
+check("Editor bietet tap_action an", schemaNames.some((x) => x.includes("tap_action")), true);
+check("Editor bietet die Farbe des Kartensymbols an", schemaNames.some((x) => x.startsWith("primary,secondary,icon,color")), true);
+check("Editor bietet den Popup-Titel je Meldung an", schemaNames.some((x) => x.includes("tap_action,dialog_title")), true);
+check("primary steht direkt vor secondary", schemaNames.some((x) => x.includes("primary,secondary")), true);
+check("Kartenebene beginnt mit primary,secondary,icon", schemaNames.some((x) => x.startsWith("primary,secondary,icon")), true);
+let emitted = null;
+editor.addEventListener("config-changed", (ev) => { emitted = ev.detail.config; });
+editor.shadowRoot.querySelector('[data-action="group.add"]').click();
+check("'Gruppe hinzufügen' meldet 8 Gruppen", emitted ? emitted.groups.length : 0, 8);
+editor.shadowRoot.querySelector('[data-action="group.del.7"]').click();
+check("'Gruppe löschen' meldet wieder 7", emitted.groups.length, 7);
+editor.shadowRoot.querySelector('[data-action="item.add.0"]').click();
+check("'Meldung hinzufügen' wirkt in Gruppe 1", emitted.groups[0].items.length, 2);
+// Aufgeklappter Zustand muss Neubauten und Umsortieren überleben
+const g0 = editor.shadowRoot.querySelector(".group");
+g0.dispatchEvent(new CustomEvent("expanded-changed", { detail: { expanded: true } }));
+editor.shadowRoot.querySelector('[data-action="item.add.0"]').click();
+check("Gruppe bleibt nach 'Meldung hinzufügen' offen", editor.shadowRoot.querySelectorAll(".group[expanded]").length, 1);
+check("und zwar die erste", [...editor.shadowRoot.querySelectorAll(".group")].indexOf(editor.shadowRoot.querySelector(".group[expanded]")), 0);
+editor.shadowRoot.querySelector('[data-action="group.down.0"]').click();
+check("nach dem Verschieben wandert der offene Zustand mit", [...editor.shadowRoot.querySelectorAll(".group")].indexOf(editor.shadowRoot.querySelector(".group[expanded]")), 1);
+check("neue Gruppe wird gleich aufgeklappt", (() => {
+  editor.shadowRoot.querySelector('[data-action="group.add"]').click();
+  const panels = [...editor.shadowRoot.querySelectorAll(".group")];
+  return panels.indexOf(editor.shadowRoot.querySelector(".group[expanded]:last-of-type")) === panels.length - 1;
+})(), true);
+editor.shadowRoot.querySelector('[data-action="cond.add.0.0"]').click();
+check("'Bedingung hinzufügen' wirkt", emitted.groups[0].items[0].conditions.length, 2);
+editor.remove();
+
+// Regression: HA ruft setConfig nach jedem Tastendruck erneut auf. Wird dabei
+// das DOM neu gebaut, verliert das Eingabefeld den Fokus und HA öffnet seine
+// Schnellsuche (Bug in 0.1.0).
+const e2 = document.createElement("notification-summary-card-editor");
+document.body.appendChild(e2);
+e2.hass = hassWith({});
+e2.setConfig(JSON.parse(JSON.stringify(CONFIG)));
+const formBefore = e2.shadowRoot.querySelector("ha-form");
+const typed = JSON.parse(JSON.stringify(CONFIG));
+typed.groups[0].name = "Alarm!";
+e2.setConfig(typed);
+check("Tippen baut den Editor NICHT neu (Fokus bleibt)", e2.shadowRoot.querySelector("ha-form") === formBefore, true);
+check("Wert wird trotzdem nachgezogen", e2.shadowRoot.querySelectorAll(".group .title")[0].textContent.length > 0, true);
+const added = JSON.parse(JSON.stringify(typed));
+added.groups.push({ name: "Neu", icon: "mdi:plus", items: [] });
+e2.setConfig(added);
+check("neue Gruppe baut neu", e2.shadowRoot.querySelector("ha-form") !== formBefore, true);
+check("neue Gruppe ist sichtbar", e2.shadowRoot.querySelectorAll(".group").length, 8);
+e2.remove();
+
+// getConfigElement muss ein Element MIT setConfig liefern - fehlt es, meldet HA
+// "Konfigurationsfehler: setConfig is not a function"
+const cardClass = customElements.get("notification-summary-card");
+const cfgEl = await cardClass.getConfigElement();
+check("getConfigElement liefert den Editor", cfgEl.tagName.toLowerCase(), "notification-summary-card-editor");
+check("Editor hat setConfig", typeof cfgEl.setConfig, "function");
+check("Editor hat einen hass-Setter", typeof Object.getOwnPropertyDescriptor(Object.getPrototypeOf(cfgEl), "hass").set, "function");
+
+// Pulsieren: die Gruppe 'Alarm' hat pulse:true - das Symbol muss in der Liste
+// und im Dialog pulsieren, nicht nur der Chip
+const puls = makeCard({ "binary_sensor.demo_leak": "on" });
+check("Liste: Symbol der Alarm-Meldung pulsiert", puls.shadowRoot.querySelectorAll(".shape.pulse").length, 1);
+puls.hass = hassWith({
+  "binary_sensor.demo_leak": "on",
+  "sensor.demo_bin_general": "0", "sensor.demo_bin_paper": "1", "sensor.demo_bin_bio": "1",
+});
+puls.shadowRoot.querySelector(".main").click();
+check("Dialog: Alarm pulsiert, Müll nicht", puls.shadowRoot.querySelectorAll("ha-dialog .shape.pulse").length, 1);
+check("Dialog: Müll-Symbole ohne Puls", puls.shadowRoot.querySelectorAll("ha-dialog .shape:not(.pulse)").length, 3);
+puls.remove();
+
+// eigener Titel für das Popup einer Meldung
+const titled = {
+  compact_above: 0,
+  groups: [{ name: "Müllabfuhr", icon: "mdi:trash-can", color: "amber", items: [
+    { entity: "sensor.demo_bin_general", primary: "Restmüll",
+      dialog_title: "Restmüll — nächste Leerungen",
+      conditions: [{ type: "below", value: 99 }],
+      dialog_card: { type: "custom:demo-calendar-card" } },
+  ]}],
+};
+const tt = makeCard({}, titled);
+tt.shadowRoot.querySelector(".chip").click();
+tt.shadowRoot.querySelector("ha-dialog .row").click();
+check("Popup nutzt dialog_title als Überschrift", tt.shadowRoot.querySelector("ha-dialog .dtitle-text").textContent, "Restmüll — nächste Leerungen");
+tt.remove();
+
+// dialog_card: Klick auf die Meldung öffnet das Popup (früher browser_mod)
+const withDialog = {
+  compact_above: 0,
+  groups: [
+    { name: "Müllabfuhr", icon: "mdi:trash-can", color: "amber", items: [
+      { entity: "sensor.demo_bin_general", primary: "Restmüll",
+        conditions: [{ type: "below", value: 99 }],
+        dialog_card: { type: "custom:demo-calendar-card", entities: ["calendar.muell"] } },
+      { entity: "sensor.demo_bin_bio", primary: "Biomüll",
+        conditions: [{ type: "below", value: 99 }] },
+    ]},
+  ],
+};
+const dc = makeCard({}, withDialog);
+dc.shadowRoot.querySelector(".chip").click();
+check("Gruppen-Dialog zeigt beide Meldungen", dc.shadowRoot.querySelectorAll("ha-dialog .row").length, 2);
+check("Gruppen-Dialog bettet die Karte NICHT ein", dc.shadowRoot.querySelectorAll("ha-dialog .extra").length, 0);
+check("nur die Meldung mit Popup bekommt einen Pfeil", dc.shadowRoot.querySelectorAll("ha-dialog .row .more").length, 1);
+dc.shadowRoot.querySelectorAll("ha-dialog .row")[0].click();
+check("Klick öffnet den Karten-Dialog", dc.shadowRoot.querySelectorAll("ha-dialog .extra").length, 1);
+check("Karten-Dialog hat einen Zurück-Knopf", !!dc.shadowRoot.querySelector('[data-back="1"]'), true);
+await new Promise((r) => setTimeout(r, 0));   // _fillExtras ist asynchron
+const stubCard = dc.shadowRoot.querySelector(".stub-card");
+check("die zugewiesene Karte wird erzeugt", stubCard ? stubCard.dataset.cardType : "", "custom:demo-calendar-card");
+dc.shadowRoot.querySelector('[data-back="1"]').click();
+check("Zurück führt in die Gruppenliste", dc.shadowRoot.querySelectorAll("ha-dialog .row").length, 2);
+dc.shadowRoot.querySelectorAll("ha-dialog .row")[1].click();
+check("Meldung ohne Popup öffnet keinen Karten-Dialog", dc.shadowRoot.querySelectorAll("ha-dialog .extra").length, 0);
+dc.remove();
+
+// 0.1.13: der Dialog muss seinen Inhalt aktualisieren, ohne sich zu schließen.
+// Beispiel: Spülmaschine fertig -> Kachel angeklickt -> Meldung weg -> im Popup
+// muss die Kachel verschwinden, nicht nur in der Karte.
+const live = makeCard({
+  "input_boolean.demo_dishwasher_done": "on",
+  "input_boolean.demo_washer_done": "on",
+  "sensor.demo_bin_general": "0",
+}, { ...CONFIG, compact_above: 0 });
+live.shadowRoot.querySelectorAll(".chip")[1].click();   // Hausgeräte
+check("Popup zeigt beide Geräte", live.shadowRoot.querySelectorAll("ha-dialog .row").length, 2);
+const dialogVorher = live.shadowRoot.querySelector("ha-dialog");
+live.hass = hassWith({
+  "input_boolean.demo_dishwasher_done": "off",         // ausgeschaltet
+  "input_boolean.demo_washer_done": "on",
+  "sensor.demo_bin_general": "0",
+});
+check("Popup aktualisiert sich: nur noch ein Gerät", live.shadowRoot.querySelectorAll("ha-dialog .row").length, 1);
+check("dabei bleibt derselbe Dialog stehen", live.shadowRoot.querySelector("ha-dialog") === dialogVorher, true);
+check("Verbleibendes Gerät ist die Waschmaschine", live.shadowRoot.querySelector("ha-dialog .row .primary").textContent, "Waschmaschine");
+live.hass = hassWith({ "input_boolean.demo_washer_done": "off", "sensor.demo_bin_general": "0" });
+check("letzte Meldung weg -> Popup schließt", live.shadowRoot.querySelectorAll("ha-dialog").length, 0);
+check("Karte selbst zeigt weiter die Müll-Meldung", live.shadowRoot.querySelectorAll(".row").length, 1);
+live.remove();
+
+// Karten-Popup darf nach dem Wegfall einer anderen Meldung nicht verrutschen
+const drift = makeCard({ "sensor.demo_bin_general": "0", "sensor.demo_bin_bio": "0" }, {
+  compact_above: 0,
+  groups: [{ name: "Müllabfuhr", icon: "mdi:trash-can", color: "amber", items: [
+    { entity: "sensor.demo_bin_general", primary: "Restmüll", conditions: [{ type: "below", value: 2 }],
+      dialog_card: { type: "custom:demo-calendar-a" } },
+    { entity: "sensor.demo_bin_bio", primary: "Biomüll", conditions: [{ type: "below", value: 2 }],
+      dialog_card: { type: "custom:demo-calendar-b" } },
+  ]}],
+});
+drift.shadowRoot.querySelector(".chip").click();
+drift.shadowRoot.querySelectorAll("ha-dialog .row")[1].click();   // Biomüll
+check("Popup zeigt Biomüll", drift.shadowRoot.querySelector("ha-dialog .dtitle-text").textContent, "Biomüll");
+drift.hass = hassWith({ "sensor.demo_bin_general": "9", "sensor.demo_bin_bio": "0" });  // Restmüll fällt weg
+check("Popup zeigt weiter Biomüll, nicht die nachgerutschte Meldung", drift.shadowRoot.querySelector("ha-dialog .dtitle-text").textContent, "Biomüll");
+check("itemKey ist positionsunabhängig", itemKey({ entity: "a.b", primary: "X" }), "a.b|X");
+drift.remove();
+
+// Regression 0.1.7: der Dialog darf sich beim Neu-Rendern nicht selbst schließen.
+// Vorher wurde beim Öffnen des Karten-Dialogs das ganze Shadow-DOM ersetzt, der
+// alte Dialog feuerte 'closed' und räumte den Zustand ab.
+const keep = makeCard({}, withDialog);
+keep.shadowRoot.querySelector(".chip").click();
+check("Dialog offen", keep.shadowRoot.querySelectorAll("ha-dialog").length, 1);
+keep.hass = hassWith({ "sensor.demo_bin_paper": "0" });   // Zustandsänderung
+check("Dialog bleibt bei Zustandsänderung offen", keep.shadowRoot.querySelectorAll("ha-dialog").length, 1);
+keep.shadowRoot.querySelectorAll("ha-dialog .row")[0].click();
+check("Karten-Dialog bleibt offen", keep.shadowRoot.querySelectorAll("ha-dialog .extra").length, 1);
+keep.shadowRoot.querySelector("ha-dialog").dispatchEvent(new Event("closed"));
+check("echtes Schließen wirkt", keep.shadowRoot.querySelectorAll("ha-dialog").length, 0);
+check("Karte selbst ist noch da", keep.shadowRoot.querySelectorAll("ha-card.compact").length, 1);
+keep.remove();
+
+// 0.1.16: im Karteneditor erst fragen, sonst reisst das Popup den Editor ab
+const echterConfirm = window.confirm;
+let gefragt = 0;
+const ed = makeCard({ "sensor.demo_bin_general": "0", "sensor.demo_bin_bio": "1", "binary_sensor.demo_leak": "on" }, { ...CONFIG, compact_above: 0 });
+check("ohne Editor wird nicht gefragt", (() => {
+  window.confirm = () => { gefragt++; return true; };
+  ed.shadowRoot.querySelector(".chip").click();
+  return gefragt;
+})(), 0);
+check("Popup ist offen", ed.shadowRoot.querySelectorAll("ha-dialog").length, 1);
+ed._dialogGroup = null; ed._render();
+
+// 0.1.25: 'preview' allein darf NICHT mehr fragen - das griff auch im
+// Bearbeitungsmodus des Dashboards
+ed.preview = true;
+window.confirm = () => { gefragt++; return true; };
+ed.shadowRoot.querySelector(".chip").click();
+check("preview allein löst keine Rückfrage aus", gefragt, 0);
+ed._dialogGroup = null; ed._render();
+ed.preview = false;
+ed.remove();
+
+// gefragt wird nur innerhalb der Karteneditor-Vorschau. Dafür einen
+// Eltern-Container mit passendem Namen nachbilden.
+for (const tag of ["hui-card-element-editor", "hui-card-options"]) {
+  if (!customElements.get(tag)) {
+    customElements.define(tag, class extends HTMLElement {
+      constructor() { super(); this.attachShadow({ mode: "open" }); }
+    });
+  }
+}
+function imContainer(tag) {
+  const huelle = document.createElement(tag);
+  document.body.appendChild(huelle);
+  const karte = document.createElement("notification-summary-card");
+  karte.setConfig({ type: "custom:notification-summary-card", ...CONFIG, compact_above: 0 });
+  huelle.shadowRoot.appendChild(karte);
+  karte.hass = hassWith({ "sensor.demo_bin_general": "0", "sensor.demo_bin_bio": "1", "binary_sensor.demo_leak": "on" });
+  return { huelle, karte };
+}
+window.confirm = () => { gefragt++; return false; };
+const imEditor = imContainer("hui-card-element-editor");
+imEditor.karte.shadowRoot.querySelector(".chip").click();
+check("im Karteneditor wird gefragt", gefragt, 1);
+check("bei 'Nein' bleibt das Popup zu", imEditor.karte.shadowRoot.querySelectorAll("ha-dialog").length, 0);
+imEditor.huelle.remove();
+
+const imDashboard = imContainer("hui-card-options");
+imDashboard.karte.shadowRoot.querySelector(".chip").click();
+check("im Dashboard-Bearbeitungsmodus wird NICHT gefragt", gefragt, 1);
+check("dort öffnet das Popup direkt", imDashboard.karte.shadowRoot.querySelectorAll("ha-dialog").length, 1);
+imDashboard.huelle.remove();
+window.confirm = echterConfirm;
+// ein 'Ja' gilt für die weiteren Klicks derselben Karte
+window.confirm = () => { gefragt++; return true; };
+const nochmal = imContainer("hui-card-element-editor");
+nochmal.karte.shadowRoot.querySelector(".chip").click();
+check("bei 'Ja' öffnet das Popup", nochmal.karte.shadowRoot.querySelectorAll("ha-dialog").length, 1);
+check("dafür wurde einmal gefragt", gefragt, 2);
+nochmal.karte._dialogGroup = null; nochmal.karte._render();
+nochmal.karte.shadowRoot.querySelector(".chip").click();
+check("nach einem 'Ja' wird nicht erneut gefragt", gefragt, 2);
+nochmal.huelle.remove();
+window.confirm = echterConfirm;
+
+// Regression 0.1.4: ein Custom Element darf im Konstruktor KEINE Attribute
+// setzen. Sonst wirft der Konstruktor, das Element bleibt un-upgegradet und HA
+// meldet in der Vorschau "Konfigurationsfehler: setConfig is not a function".
+const fresh = document.createElement("notification-summary-card");
+check("createElement liefert ein hochgestuftes Element", typeof fresh.setConfig, "function");
+check("Konstruktor setzt keine Attribute", fresh.attributes.length, 0);
+document.body.appendChild(fresh);
+check("Version wird beim Verbinden gesetzt", fresh.getAttribute("data-nsc-version"), _internals.VERSION);
+fresh.remove();
+const freshEditor = document.createElement("notification-summary-card-editor");
+check("Editor-Element ist ebenfalls hochgestuft", typeof freshEditor.setConfig, "function");
+check("Editor-Konstruktor setzt keine Attribute", freshEditor.attributes.length, 0);
+
+// Version muss ohne Konsole ablesbar sein
+const versioned = makeCard({ "sensor.demo_bin_general": "0" });
+check("Karte tragt die Version als Attribut", /^\d+\.\d+\.\d+$/.test(versioned.getAttribute("data-nsc-version")), true);
+versioned.remove();
+const e3 = document.createElement("notification-summary-card-editor");
+document.body.appendChild(e3);
+e3.hass = hassWith({});
+e3.setConfig(JSON.parse(JSON.stringify(CONFIG)));
+const shown = e3.shadowRoot.querySelector(".version b");
+check("Editor zeigt die Version an", !!shown && /^\d+\.\d+\.\d+$/.test(shown.textContent), true);
+check("Version in Editor und Attribut ist dieselbe", shown.textContent, _internals.VERSION);
+const diag = e3.shadowRoot.querySelector(".version").textContent;
+check("Anzeige nennt die Zahl der Schlüssel", /\d+ Schlüssel/.test(diag), true);
+check("Anzeige nennt, ob type vorhanden ist", /type [✓✗]/.test(diag), true);
+check("Anzeige nennt die Zahl der Gruppen", /\d+ Gruppen/.test(diag), true);
+e3.remove();
+
+// Tastendrücke aus Eingabefeldern dürfen HAs Schnellsuche nicht erreichen
+const e4 = document.createElement("notification-summary-card-editor");
+document.body.appendChild(e4);
+e4.hass = hassWith({});
+e4.setConfig(JSON.parse(JSON.stringify(CONFIG)));
+let reachedDocument = 0;
+const spy = () => { reachedDocument++; };
+document.addEventListener("keydown", spy);
+const probeInput = document.createElement("input");
+e4.shadowRoot.appendChild(probeInput);
+probeInput.dispatchEvent(new KeyboardEvent("keydown", { key: "m", bubbles: true, composed: true }));
+check("Buchstabe aus einem Eingabefeld erreicht das Dokument nicht", reachedDocument, 0);
+probeInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, composed: true }));
+check("Escape kommt durch (Dialog bleibt schließbar)", reachedDocument, 1);
+const probeDiv = e4.shadowRoot.querySelector(".version");
+probeDiv.dispatchEvent(new KeyboardEvent("keydown", { key: "m", bubbles: true, composed: true }));
+check("Taste außerhalb eines Eingabefelds wird nicht blockiert", reachedDocument, 2);
+document.removeEventListener("keydown", spy);
+e4.remove();
+
+// 0.1.17: Meldungen sind ebenfalls einklappbar
+const e5 = document.createElement("notification-summary-card-editor");
+document.body.appendChild(e5);
+e5.hass = hassWith({});
+e5.setConfig(JSON.parse(JSON.stringify(CONFIG)));
+check("Meldungen sind Panels", e5.shadowRoot.querySelector(".item").tagName.toLowerCase(), "ha-expansion-panel");
+check("Meldungen starten eingeklappt", e5.shadowRoot.querySelectorAll(".item[expanded]").length, 0);
+check("Bedingungen bleiben einfache Kästen", e5.shadowRoot.querySelector(".cond").tagName.toLowerCase(), "div");
+e5.shadowRoot.querySelector('[data-action="item.add.0"]').click();
+check("neue Meldung wird gleich aufgeklappt", e5.shadowRoot.querySelectorAll(".item[expanded]").length, 1);
+check("Editor bietet multiline_secondary an", [...e5.shadowRoot.querySelectorAll("ha-form")].some((f) => (f.schema || []).some((x) => x.name === "multiline_secondary")), true);
+e5.remove();
+
+// multiline_secondary: false klemmt die zweite Zeile
+const ml = makeCard({ "sensor.demo_bin_general": "0" }, {
+  compact_above: 99, columns: 1,
+  groups: [{ name: "Müll", icon: "mdi:trash-can", items: [
+    { entity: "sensor.demo_bin_general", primary: "Restmüll", secondary: "Zeile 1\nZeile 2",
+      conditions: [{ type: "below", value: 2 }] },
+  ]}],
+});
+check("Standard: zweite Zeile darf umbrechen", ml.shadowRoot.querySelectorAll(".secondary.oneline").length, 0);
+ml.setConfig({ type: "custom:notification-summary-card", compact_above: 99, columns: 1,
+  groups: [{ name: "Müll", icon: "mdi:trash-can", items: [
+    { entity: "sensor.demo_bin_general", primary: "Restmüll", secondary: "Zeile 1\nZeile 2",
+      multiline_secondary: false, conditions: [{ type: "below", value: 2 }] },
+  ]}] });
+ml.hass = hassWith({ "sensor.demo_bin_general": "0" });
+check("multiline_secondary: false klemmt sie", ml.shadowRoot.querySelectorAll(".secondary.oneline").length, 1);
+ml.remove();
+
+// 0.1.20: der Editor darf niemals eine unvollständige Konfiguration melden.
+// Fehlt 'type' im YAML-Editor, ist die Karte nach dem Speichern kaputt.
+const e7 = document.createElement("notification-summary-card-editor");
+document.body.appendChild(e7);
+let vorSetConfig = 0;
+e7.addEventListener("config-changed", () => { vorSetConfig++; });
+e7.hass = hassWith({});                      // hass VOR setConfig, wie in HA
+check("vor setConfig wird nichts gemeldet", vorSetConfig, 0);
+check("vor setConfig wird auch nichts gebaut", e7.shadowRoot.querySelectorAll("ha-form").length, 0);
+
+const voll = { type: "custom:notification-summary-card", card_mod: { style: "x" }, view_layout: { position: "sidebar" }, ...CONFIG };
+e7.setConfig(JSON.parse(JSON.stringify(voll)));
+let gemeldet = null;
+e7.addEventListener("config-changed", (ev) => { gemeldet = ev.detail.config; });
+e7.shadowRoot.querySelector('[data-action="group.add"]').click();
+check("gemeldete Konfiguration behält type", gemeldet.type, "custom:notification-summary-card");
+check("… behält card_mod", !!gemeldet.card_mod, true);
+check("… behält unbekannte Schlüssel (view_layout)", gemeldet.view_layout.position, "sidebar");
+for (const k of ["primary", "secondary", "icon", "compact_above", "badge_from", "columns", "dialog_title", "hide_when_empty"]) {
+  check(`… enthält '${k}'`, gemeldet[k] !== undefined, true);
+}
+check("… hat keine undefined-Werte", Object.values(gemeldet).some((v) => v === undefined), false);
+// Reihenfolge: 'type' zuerst, 'groups' zuletzt - sonst beginnt die YAML-Ansicht
+// mit dem längsten Block und alles andere steht weit darunter
+const reihenfolge = Object.keys(gemeldet);
+check("gemeldete Konfiguration beginnt mit type", reihenfolge[0], "type");
+check("… und endet mit groups", reihenfolge[reihenfolge.length - 1], "groups");
+check("… allgemeine Felder stehen vor groups", reihenfolge.indexOf("primary") < reihenfolge.indexOf("groups"), true);
+check("… card_mod steht vor groups", reihenfolge.indexOf("card_mod") < reihenfolge.indexOf("groups"), true);
+e7.remove();
+
+// card_mod steht auf Kartenebene - der Editor darf es nicht verschlucken
+const mitMod = { ...CONFIG, card_mod: { style: "ha-card.tile { border: 1px solid red; }" } };
+const e6 = document.createElement("notification-summary-card-editor");
+document.body.appendChild(e6);
+e6.hass = hassWith({});
+e6.setConfig(JSON.parse(JSON.stringify(mitMod)));
+let raus = null;
+e6.addEventListener("config-changed", (ev) => { raus = ev.detail.config; });
+e6.shadowRoot.querySelector('[data-action="group.add"]').click();
+check("Editor behält card_mod bei einer Änderung", raus && raus.card_mod ? raus.card_mod.style : "", "ha-card.tile { border: 1px solid red; }");
+e6.remove();
+const cmCard = document.createElement("notification-summary-card");
+cmCard.setConfig({ type: "custom:notification-summary-card", ...mitMod });
+check("Karte akzeptiert card_mod in der Konfiguration", true, true);
+cmCard.remove();
+
+// 0.1.23: dialog_theme schaltet das Aussehen des Popups um
+for (const [thema, erwartet] of [["auto", ""], ["dark", "dark"], ["light", "light"]]) {
+  const dc2 = makeCard({ "sensor.demo_bin_general": "0", "sensor.demo_bin_bio": "1", "binary_sensor.demo_leak": "on" }, { ...CONFIG, compact_above: 0, dialog_theme: thema });
+  dc2.shadowRoot.querySelector(".chip").click();
+  const dlg = dc2.shadowRoot.querySelector("ha-dialog");
+  check(`dialog_theme '${thema}' setzt die Klasse '${erwartet}'`, dlg.getAttribute("class") || "", erwartet);
+  dc2.remove();
+}
+const themaCss = [...makeCard({ "sensor.demo_bin_general": "0" }).shadowRoot.querySelectorAll("style")].map((x) => x.textContent).join("");
+check("auto setzt keine Dialogfarbe", /ha-dialog \{[^}]*--ha-dialog-surface-background/.test(themaCss), false);
+check("dark-Variante ist definiert", themaCss.includes("ha-dialog.dark {"), true);
+check("light-Variante ist definiert", themaCss.includes("ha-dialog.light {"), true);
+check("Standard ist auto", _internals.DEFAULTS.dialog_theme, "auto");
+
+// 0.1.19: card_mod-Griffe und ein Style, der Neu-Rendern übersteht
+const cm = makeCard({ "sensor.demo_bin_general": "0", "sensor.demo_bin_bio": "1" }, { ...CONFIG, compact_above: 99, columns: 1 });
+check("Kachel trägt data-entity", cm.shadowRoot.querySelector('ha-card.tile[data-entity="sensor.demo_bin_general"]') !== null, true);
+check("Kachel trägt data-group", cm.shadowRoot.querySelector('ha-card.tile[data-group="1"]') !== null, true);
+// wie card_mod: eigenes <style> ins Shadow-DOM hängen
+const fremd = document.createElement("style");
+fremd.id = "von-card-mod";
+fremd.textContent = 'ha-card.tile[data-entity="sensor.demo_bin_bio"] { border: 1.5px outset red; }';
+cm.shadowRoot.appendChild(fremd);
+cm.hass = hassWith({ "sensor.demo_bin_general": "0", "sensor.demo_bin_bio": "0" });   // Neu-Rendern
+check("fremdes <style> übersteht das Neu-Rendern", cm.shadowRoot.querySelector("#von-card-mod") !== null, true);
+check("Karte hat trotzdem neu gerendert", cm.shadowRoot.querySelectorAll("ha-card.tile").length, 2);
+cm.remove();
+const chipCard = makeCard({ "sensor.demo_bin_general": "0", "sensor.demo_bin_paper": "1", "binary_sensor.demo_leak": "on" });
+check("Chip trägt data-count", chipCard.shadowRoot.querySelector('.chip[data-count="2"]') !== null, true);
+chipCard.remove();
+
+// Maße folgen den Mushroom-Variablen, mit deren Standardwerten als Rückfall
+const maße = [...makeCard({ "sensor.demo_bin_general": "0" }).shadowRoot.querySelectorAll("style")].map((x) => x.textContent).join("");
+for (const [v, standard] of [
+  ["--mush-icon-size", "36px"],
+  ["--mush-icon-symbol-size", "0.667em"],
+  ["--mush-icon-border-radius", "50%"],
+  ["--mush-card-primary-font-size", "14px"],
+  ["--mush-card-secondary-font-size", "12px"],
+  ["--mush-spacing", "10px"],
+]) {
+  check(`${v} wird gelesen, Rückfall ${standard}`, maße.includes(`var(${v}, ${standard})`), true);
+}
+for (const v of ["--nsc-tile-padding", "--nsc-shape-size", "--nsc-shape-radius", "--nsc-icon-size", "--nsc-gap"]) {
+  check(`eigene Übersteuerung ${v} vorhanden`, maße.includes(v), true);
+}
+check("Symbolfläche setzt font-size für die em-Rechnung", /\.shape \{[^}]*font-size:/.test(maße), true);
+
+// Startkonfiguration: wenn STUB_CONFIG gesetzt ist, kommt sie hier heraus
+const stubConfig = customElements.get("notification-summary-card").getStubConfig(hassWith({}));
+check("getStubConfig liefert Gruppen", Array.isArray(stubConfig.groups) && stubConfig.groups.length > 0, true);
+check("getStubConfig ist eine Kopie", stubConfig !== customElements.get("notification-summary-card").getStubConfig(hassWith({})), true);
+
+// --- Ergebnis ------------------------------------------------------------ //
+const box = document.querySelector("#summary");
+box.textContent = fail === 0 ? `alle ${pass} Tests ok` : `${fail} von ${pass + fail} Tests fehlgeschlagen`;
+box.className = fail === 0 ? "pass" : "nope";
+</script>
+</body>
+</html>

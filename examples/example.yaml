@@ -1,0 +1,82 @@
+# Example configuration. Replace the entities with your own.
+type: custom:notification-summary-card
+primary: '{count} notifications'
+secondary: Tap for details
+icon: mdi:note-multiple
+compact_above: 2
+badge_from: 2
+columns: 2
+dialog_title: Notifications
+dialog_theme: auto
+hide_when_empty: true
+groups:
+  - name: Alarm
+    icon: mdi:water-alert
+    color: red
+    pulse: true
+    items:
+      - entity: binary_sensor.basement_water_leak
+        primary: Attention!
+        secondary: Water in the basement
+        icon: mdi:alert-circle
+        color: red
+        conditions:
+          - type: state
+            value: 'on'
+
+  - name: Waste collection
+    icon: mdi:trash-can
+    color: amber
+    items:
+      - entity: sensor.days_until_waste_collection
+        primary: Waste bin
+        secondary: |
+          {% if states('sensor.days_until_waste_collection')|int(9) == 0 %}
+          today
+          {% else %}
+          in {{ states('sensor.days_until_waste_collection') }} days
+          {% endif %}
+        icon: mdi:trash-can-outline
+        conditions:
+          - type: below
+            value: 2
+        # Tapping the notification opens this card as a popup
+        dialog_card:
+          type: calendar
+          entities:
+            - calendar.waste_collection
+
+  - name: Appliances
+    icon: mdi:washing-machine
+    color: green
+    items:
+      - entity: input_boolean.washer_finished
+        primary: Washing machine
+        secondary: |
+          {{ 'finished' if is_state('input_boolean.washer_finished','on') else 'running' }}
+        icon: mdi:washing-machine
+        color: |
+          {{ 'red' if is_state('input_boolean.washer_finished','on') else 'green' }}
+        match: any
+        conditions:
+          - type: state
+            value: 'on'
+          - entity: input_boolean.washer_running
+            type: state
+            value: 'on'
+        tap_action:
+          action: perform-action
+          perform_action: script.acknowledge_washer
+
+  - name: Devices offline
+    icon: mdi:lan-disconnect
+    color: orange
+    items:
+      # 'count: state' counts the numeric value of the entity instead of one
+      # notification - the badge then shows the number of devices.
+      - entity: sensor.devices_offline
+        primary: Devices offline
+        count: state
+        conditions:
+          - type: above
+            value: 0

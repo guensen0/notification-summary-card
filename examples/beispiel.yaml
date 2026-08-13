@@ -1,0 +1,81 @@
+# Beispielkonfiguration. Entitäten durch eigene ersetzen.
+type: custom:notification-summary-card
+primary: '{count} Meldungen'
+secondary: Anklicken um Details zu sehen
+icon: mdi:note-multiple
+compact_above: 2
+badge_from: 2
+columns: 2
+dialog_title: Meldungen
+hide_when_empty: true
+groups:
+  - name: Alarm
+    icon: mdi:water-alert
+    color: red
+    pulse: true
+    items:
+      - entity: binary_sensor.wasser_keller
+        primary: Achtung!
+        secondary: Wasser im Keller
+        icon: mdi:alert-circle
+        color: red
+        conditions:
+          - type: state
+            value: 'on'
+
+  - name: Müllabfuhr
+    icon: mdi:trash-can
+    color: amber
+    items:
+      - entity: sensor.tage_bis_restmuell
+        primary: Restmüll
+        secondary: |
+          {% if states('sensor.tage_bis_restmuell')|int(9) == 0 %}
+          heute
+          {% else %}
+          in {{ states('sensor.tage_bis_restmuell') }} Tagen
+          {% endif %}
+        icon: mdi:trash-can-outline
+        conditions:
+          - type: below
+            value: 2
+        # Ein Klick öffnet diese Karte als Popup
+        dialog_card:
+          type: calendar
+          entities:
+            - calendar.abfall
+
+  - name: Hausgeräte
+    icon: mdi:washing-machine
+    color: green
+    items:
+      - entity: input_boolean.waschmaschine_fertig
+        primary: Waschmaschine
+        secondary: |
+          {{ 'fertig' if is_state('input_boolean.waschmaschine_fertig','on') else 'läuft' }}
+        icon: mdi:washing-machine
+        color: |
+          {{ 'red' if is_state('input_boolean.waschmaschine_fertig','on') else 'green' }}
+        match: any
+        conditions:
+          - type: state
+            value: 'on'
+          - entity: input_boolean.waschmaschine_laeuft
+            type: state
+            value: 'on'
+        tap_action:
+          action: perform-action
+          perform_action: script.waschmaschine_quittieren
+
+  - name: Geräte offline
+    icon: mdi:lan-disconnect
+    color: orange
+    items:
+      # 'count: state' zählt den Zahlenwert der Entität statt einer Meldung -
+      # der Badge zeigt dann die Anzahl der Geräte.
+      - entity: sensor.anzahl_geraete_offline
+        primary: Geräte offline
+        count: state
+        conditions:
+          - type: above
+            value: 0
