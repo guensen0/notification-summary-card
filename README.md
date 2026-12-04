@@ -52,7 +52,7 @@ add a notification, choose an entity — done. A complete example is in
 |---|---|---|---|
 | `primary` | string | `{count} notifications` | first line of the compact view; `{count}` is replaced, templates allowed |
 | `secondary` | string | `Tap for details` | second line, templates allowed |
-| `icon` | icon | `mdi:note-multiple` | icon of the compact row |
+| `icon` | icon | `mdi:note-multiple` | icon of the compact row; templates allowed |
 | `color` | color | – | color of that icon |
 | `compact_above` | number | `2` | more than this many notifications → compact view |
 | `badge_from` | number | `2` | show the badge from this count per group |
@@ -68,7 +68,7 @@ add a notification, choose an entity — done. A complete example is in
 | Option | Meaning |
 |---|---|
 | `name` | heading in the dialog, tooltip on the chip |
-| `icon` | icon of the chip |
+| `icon` | icon of the chip; templates allowed |
 | `color` | color name (`red`, `amber`, `light-blue` …), any CSS color, or a template |
 | `pulse` | icon pulses while the group has a notification — on the chip **and** on the notification |
 | `items` | the notifications of this group |
@@ -80,7 +80,7 @@ add a notification, choose an entity — done. A complete example is in
 | `entity` | entity of the notification; default target for taps and conditions |
 | `primary` | first line; templates allowed |
 | `secondary` | second line; templates allowed, `\n` creates line breaks |
-| `icon`, `color` | override the group |
+| `icon`, `color` | override the group; templates allowed |
 | `conditions` | when does this count as a notification? See below |
 | `match` | `any` (default) or `all` |
 | `count` | `one` (default) or `state` — then the **numeric value** of the entity is counted |
@@ -145,7 +145,7 @@ Assistant's `loadCardHelpers()`, so any installed card works.
 
 ## Templates
 
-`primary`, `secondary`, `color`, `dialog_title` and conditions of type `template`
+`primary`, `secondary`, `color`, `icon`, `dialog_title` and conditions of type `template`
 may contain Jinja. They are rendered live through the `render_template` WebSocket
 API, exactly like Home Assistant's own template cards. A field containing `{{` or
 `{%` is treated as a template.

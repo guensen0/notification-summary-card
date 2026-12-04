@@ -14,7 +14,7 @@
  * Ressource: /local/notification-summary-card.js  (Typ: JavaScript-Modul)
  */
 
-const VERSION = "0.1.25";
+const VERSION = "0.1.26";
 const CARD_TYPE = "notification-summary-card";
 const EDITOR_TAG = "notification-summary-card-editor";
 
@@ -213,15 +213,18 @@ function collectTemplates(config) {
   add(config.primary);
   add(config.secondary);
   add(config.color);
+  add(config.icon);
   add(config.dialog_title);
   for (const group of config.groups || []) {
     add(group.name);
     add(group.color);
+    add(group.icon);
     for (const item of group.items || []) {
       add(item.primary);
       add(item.secondary);
       add(item.dialog_title);
       add(item.color);
+      add(item.icon);
       for (const cond of item.conditions || []) {
         if ((cond.type || "state") === "template") add(cond.template);
       }
@@ -272,6 +275,16 @@ function resolveText(value, templates, count) {
     return rendered === undefined ? "" : String(rendered);
   }
   return String(value).replace(/\{count\}/g, String(count));
+}
+
+/**
+ * Icon aufloesen: Template rendern (Leerraum weg), sonst fester Wert.
+ * Leeres Ergebnis (Template noch nicht gerendert) -> fallback.
+ */
+function resolveIcon(value, templates, fallback) {
+  if (value === undefined || value === null || value === "") return fallback;
+  const icon = resolveText(value, templates, 0).trim();
+  return icon || fallback;
 }
 
 /* --------------------------------------------------------------------------
@@ -829,7 +842,7 @@ class NotificationSummaryCard extends HTMLElement {
                   style="--c:${c}" data-group="${index}"
                   data-count="${entry.count}"
                   title="${escapeHtml(resolveText(entry.group.name, this._templates, entry.count))}">
-            <ha-icon icon="${escapeHtml(entry.group.icon || "mdi:alert-circle")}"></ha-icon>
+            <ha-icon icon="${escapeHtml(resolveIcon(entry.group.icon, this._templates, "mdi:alert-circle"))}"></ha-icon>
             ${showBadge ? `<span class="badge">${entry.count}</span>` : ""}
           </button>`;
       })
@@ -839,7 +852,7 @@ class NotificationSummaryCard extends HTMLElement {
       <div class="row-wrap">
         <button class="main" data-group="-1">
           <div class="shape" style="--c:${color}">
-            <ha-icon icon="${escapeHtml(config.icon)}"></ha-icon>
+            <ha-icon icon="${escapeHtml(resolveIcon(config.icon, this._templates, "mdi:note-multiple"))}"></ha-icon>
           </div>
           <div class="text">
             <div class="primary">${primary}</div>
@@ -877,7 +890,11 @@ class NotificationSummaryCard extends HTMLElement {
       this._templates,
       "var(--primary-text-color)",
     );
-    const icon = item.icon || group.icon || "mdi:alert-circle";
+    const icon = resolveIcon(
+      item.icon,
+      this._templates,
+      resolveIcon(group.icon, this._templates, "mdi:alert-circle"),
+    );
     const pulse = item.pulse !== undefined ? item.pulse : group.pulse;
     const count = itemCount(item, this._hass);
     const primary = escapeHtml(
@@ -1944,5 +1961,6 @@ export const _internals = {
   isTemplate,
   cssColor,
   resolveColor,
+  resolveIcon,
   escapeHtml,
 };
